@@ -37,6 +37,7 @@ DEFAULT_PORT = 5000
 DEFAULT_BUFFER_SIZE = 4096
 DEFAULT_MAX_MESSAGE_BYTES = 4096
 SERVER_NAME = "SecureChatServer/a"
+BROADCAST_RECIPIENT = "@a"
 
 
 def configure_logging() -> None:
@@ -44,6 +45,15 @@ def configure_logging() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+
+
+def is_broadcast_recipient(recipient: str) -> bool:
+    """Return True when recipient is the broadcast keyword.
+
+    The server normalizes incoming recipient values before routing, so this
+    helper accepts raw or normalized inputs.
+    """
+    return normalize_username(recipient) == BROADCAST_RECIPIENT
 
 
 class SecureChatServer:
@@ -317,15 +327,32 @@ class SecureChatServer:
             provided_hash,
         )
         if not was_delivered:
-            self.send_user_facing_error(
-                sender_socket,
-                404,
-                "Recipient offline.",
-                f"User '{normalized_recipient}' is not currently connected.",
-            )
+            self.send_undeliverable_recipient_error(sender_socket, normalized_recipient)
+            return
+
+        if is_broadcast_recipient(normalized_recipient):
+            self._logger.info("%s -> [broadcast %s]: %s", normalized_sender, BROADCAST_RECIPIENT, body)
             return
 
         self._logger.info("%s -> %s: %s", normalized_sender, normalized_recipient, body)
+
+    def send_undeliverable_recipient_error(self, sender_socket: ssl.SSLSocket, recipient: str) -> None:
+        """Send focused delivery failure messages for direct and broadcast routes."""
+        if is_broadcast_recipient(recipient):
+            self.send_user_facing_error(
+                sender_socket,
+                404,
+                "Broadcast had no recipients.",
+                "No other connected clients were available for broadcast delivery.",
+            )
+            return
+
+        self.send_user_facing_error(
+            sender_socket,
+            404,
+            "Recipient offline.",
+            f"User '{recipient}' is not currently connected.",
+        )
 
     def route_message_to_recipient(
         self,
@@ -335,16 +362,65 @@ class SecureChatServer:
         timestamp: str,
         message_hash: str,
     ) -> bool:
-        """Forward a validated chat payload to the recipient socket."""
-        recipient_socket = self._registry.get_client_socket(recipient)
+        """Forward a validated chat payload to one recipient or all recipients.
+
+        Broadcast messages keep recipient='@a' in outbound payloads so each
+        client verifies integrity against the same canonical hash input sent by
+        the original sender.
+        """
+        if is_broadcast_recipient(recipient):
+            return self.send_to_all_clients(sender, recipient, body, timestamp, message_hash)
+
+        return self.send_to_single_client(sender, recipient, body, timestamp, message_hash, payload_recipient=recipient)
+
+    def send_to_all_clients(
+        self,
+        sender: str,
+        recipient: str,
+        body: str,
+        timestamp: str,
+        message_hash: str,
+    ) -> bool:
+        """Fan out one validated payload to every connected client except sender."""
+        delivered_count = 0
+        active_clients = self._registry.snapshot_clients()
+
+        for username in active_clients:
+            if username == sender:
+                continue
+
+            was_delivered = self.send_to_single_client(
+                sender,
+                username,
+                body,
+                timestamp,
+                message_hash,
+                payload_recipient=recipient,
+            )
+            if was_delivered:
+                delivered_count += 1
+
+        return delivered_count > 0
+
+    def send_to_single_client(
+        self,
+        sender: str,
+        connected_username: str,
+        body: str,
+        timestamp: str,
+        message_hash: str,
+        payload_recipient: str,
+    ) -> bool:
+        """Send one chat payload to a single connected client socket."""
+        recipient_socket = self._registry.get_client_socket(connected_username)
         if recipient_socket is None:
             return False
 
-        chat_payload = build_chat_message(sender, recipient, body, timestamp, message_hash)
+        chat_payload = build_chat_message(sender, payload_recipient, body, timestamp, message_hash)
         try:
             self.send_payload(recipient_socket, chat_payload)
         except OSError:
-            self.cleanup_disconnected_client(recipient)
+            self.cleanup_disconnected_client(connected_username)
             return False
 
         return True

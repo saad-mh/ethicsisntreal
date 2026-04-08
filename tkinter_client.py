@@ -13,7 +13,14 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from auth_utils import normalize_username
-from client import DEFAULT_BUFFER_SIZE, DEFAULT_HOST, DEFAULT_PORT, SecureChatClient
+from client import (
+    BROADCAST_RECIPIENT,
+    DEFAULT_BUFFER_SIZE,
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    SecureChatClient,
+    is_broadcast_recipient,
+)
 
 DEFAULT_CA_CERT_PATH = "cert.pem"
 DEFAULT_SERVER_KEY_PATH = "key.pem"
@@ -95,6 +102,7 @@ class SecureChatTkinterUI:
         ttk.Label(recipient_frame, text="Recipient").pack(side="left")
         self.recipient_entry = ttk.Entry(recipient_frame, textvariable=self.recipient_var, width=20)
         self.recipient_entry.pack(side="left", padx=(6, 12))
+        ttk.Label(recipient_frame, text=f"Use {BROADCAST_RECIPIENT} to broadcast").pack(side="left")
 
         self.clear_system_button = ttk.Button(
             recipient_frame,
@@ -195,6 +203,8 @@ class SecureChatTkinterUI:
 
         timestamp = SecureChatClient.current_timestamp_iso()
         normalized_recipient = normalize_username(recipient)
+        if is_broadcast_recipient(normalized_recipient):
+            normalized_recipient = BROADCAST_RECIPIENT
         self.update_chat_display(f"[{timestamp}] you -> {normalized_recipient}: {message_body}")
         self.message_var.set("")
 

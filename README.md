@@ -109,6 +109,10 @@ The UI provides these fields and actions:
 - Scrollable chat display
 - Message input and Send button
 
+Broadcast behavior:
+- Enter `@a` in the Recipient field to send a broadcast message.
+- The server fans out that message to all connected clients except the sender.
+
 TLS notes for the GUI mode:
 - `cert.pem` is used by the client to verify the server certificate.
 - `key.pem` remains required for the server startup and is validated by the UI as part of the project setup expectation.
@@ -119,6 +123,9 @@ TLS notes for the GUI mode:
 - /list
 - /help
 - /exit
+
+Broadcast from CLI:
+- Use `/send @a <message>` to broadcast to all connected clients except yourself.
 
 Raw text after a /send command is sent to the last recipient.
 

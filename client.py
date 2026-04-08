@@ -33,6 +33,12 @@ from message_protocol import (
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 DEFAULT_BUFFER_SIZE = 4096
+BROADCAST_RECIPIENT = "@a"
+
+
+def is_broadcast_recipient(recipient: str) -> bool:
+    """Return True when recipient matches the reserved broadcast keyword."""
+    return normalize_username(recipient) == BROADCAST_RECIPIENT
 
 StatusCallback = Callable[[str], None]
 ChatCallback = Callable[[str, str, str], None]
@@ -288,6 +294,11 @@ class SecureChatClient:
             self._emit_status("Recipient cannot be empty.")
             return False
 
+        if is_broadcast_recipient(normalized_recipient):
+            # Keep the recipient keyword canonical so all clients validate the
+            # same sender-provided hash input for broadcast messages.
+            normalized_recipient = BROADCAST_RECIPIENT
+
         timestamp = self.current_timestamp_iso()
         message_hash = compute_chat_message_hash(self.username, normalized_recipient, body, timestamp)
 
@@ -361,6 +372,10 @@ class SecureChatClient:
 
         self._emit_status(f"Received unsupported message type: {message_type}")
 
+    def is_local_or_broadcast_recipient(self, recipient: str) -> bool:
+        """Return True when a chat payload is targeted to this client instance."""
+        return recipient == self.username or is_broadcast_recipient(recipient)
+
     def on_chat_message(self, payload: dict[str, Any]) -> None:
         """Validate integrity and display incoming chat message."""
         try:
@@ -372,7 +387,7 @@ class SecureChatClient:
         normalized_sender = normalize_username(sender)
         normalized_recipient = normalize_username(recipient)
 
-        if normalized_recipient != self.username:
+        if not self.is_local_or_broadcast_recipient(normalized_recipient):
             self._emit_status("Received a message not addressed to this client; ignoring.")
             return
 
@@ -496,6 +511,7 @@ class SecureChatClient:
     def print_help() -> None:
         print("Commands:")
         print("  /send <recipient> <message>   Send a message")
+        print("     Use recipient '@a' to broadcast to all connected clients")
         print("  /list                         List online users")
         print("  /help                         Show commands")
         print("  /exit                         Disconnect")
