@@ -8,7 +8,7 @@ import socket
 import ssl
 import threading
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, List
 
 from auth_utils import normalize_username
 from crypto_utils import compute_chat_message_hash, create_client_ssl_context, verify_chat_message_hash
@@ -34,6 +34,12 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 DEFAULT_BUFFER_SIZE = 4096
 
+StatusCallback = Callable[[str], None]
+ChatCallback = Callable[[str, str, str], None]
+UserListCallback = Callable[[List[str]], None]
+ErrorCallback = Callable[[str, str, str], None]
+DisconnectCallback = Callable[[str], None]
+
 
 class SecureChatClient:
     """Manage one secure chat client session and CLI experience."""
@@ -47,12 +53,22 @@ class SecureChatClient:
         buffer_size: int,
         ca_cert_file: str | None,
         insecure_localhost: bool,
+        on_status: StatusCallback | None = None,
+        on_chat: ChatCallback | None = None,
+        on_user_list: UserListCallback | None = None,
+        on_error: ErrorCallback | None = None,
+        on_disconnect: DisconnectCallback | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.username = normalize_username(username)
         self.password = password
         self.buffer_size = buffer_size
+        self._on_status = on_status
+        self._on_chat = on_chat
+        self._on_user_list = on_user_list
+        self._on_error = on_error
+        self._on_disconnect = on_disconnect
 
         self._ssl_context = create_client_ssl_context(
             ca_cert_file=ca_cert_file,
@@ -68,29 +84,99 @@ class SecureChatClient:
         self._pending_raw_messages: list[str] = []
         self._last_recipient: str | None = None
         self._exit_sent = False
+        self._authenticated = False
+
+    @property
+    def is_connected(self) -> bool:
+        return self._socket is not None and self._running.is_set()
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self._authenticated
+
+    def _emit_status(self, message: str) -> None:
+        if self._on_status is not None:
+            self._on_status(message)
+            return
+        print(message)
+
+    def _emit_chat(self, sender: str, body: str, timestamp: str) -> None:
+        if self._on_chat is not None:
+            self._on_chat(sender, body, timestamp)
+            return
+        print(f"[{timestamp}] {sender}: {body}")
+
+    def _emit_user_list(self, users: list[str]) -> None:
+        if self._on_user_list is not None:
+            self._on_user_list(users)
+            return
+        formatted_users = ", ".join(str(user) for user in users) if users else "No users online"
+        print(f"Online users: {formatted_users}")
+
+    def _emit_error(self, code: str, message: str, details: str) -> None:
+        if self._on_error is not None:
+            self._on_error(code, message, details)
+            return
+
+        if details:
+            print(f"[ERROR {code}] {message} - {details}")
+            return
+        print(f"[ERROR {code}] {message}")
+
+    def _emit_disconnect(self, reason: str) -> None:
+        if self._on_disconnect is not None:
+            self._on_disconnect(reason)
 
     def connect_tls_socket(self) -> None:
         """Establish a TCP connection and wrap it with TLS."""
         raw_socket = socket.create_connection((self.host, self.port))
         self._socket = self._ssl_context.wrap_socket(raw_socket, server_hostname=self.host)
         self._running.set()
+        self._authenticated = False
+        self._exit_sent = False
+        self._receive_buffer = ""
+        self._pending_raw_messages = []
+
+    def connect_to_server(self) -> bool:
+        """Connect, perform handshake/auth, and start receiver thread."""
+        try:
+            self.connect_tls_socket()
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            self._emit_status(f"Failed to connect: {exc}")
+            self.close()
+            return False
+
+        if not self.receive_handshake():
+            self.close()
+            return False
+
+        if not self.send_auth_request():
+            self.close()
+            return False
+
+        self.start_receiver_thread()
+        return True
+
+    def disconnect_from_server(self) -> None:
+        """Disconnect from server and release socket resources."""
+        self.close()
 
     def receive_handshake(self) -> bool:
         """Receive and validate initial server handshake."""
         payload = self.receive_single_payload()
         if payload is None:
-            print("Server closed the connection before handshake.")
+            self._emit_status("Server closed the connection before handshake.")
             return False
 
         try:
             ensure_message_type(payload, MESSAGE_TYPE_HANDSHAKE)
         except ProtocolError as exc:
-            print(f"Invalid handshake: {exc}")
+            self._emit_status(f"Invalid handshake: {exc}")
             return False
 
-        version = payload.get("version", "unknown")
-        server_name = payload.get("server_name", "unknown")
-        print(f"Connected to {server_name} (protocol {version}).")
+        version = payload.get("version", "oops no ver")
+        server_name = payload.get("server_name", "weird server name")
+        self._emit_status(f"Connected to {server_name} (protocol {version}).")
         return True
 
     def send_auth_request(self) -> bool:
@@ -100,22 +186,27 @@ class SecureChatClient:
 
         response_payload = self.receive_single_payload()
         if response_payload is None:
-            print("Connection closed during authentication.")
+            self._emit_status("Connection closed during authentication.")
+            self._authenticated = False
             return False
 
         try:
             ensure_message_type(response_payload, MESSAGE_TYPE_AUTH_RESPONSE)
         except ProtocolError as exc:
-            print(f"Invalid authentication response: {exc}")
+            self._emit_status(f"INever seen that response: {exc}")
+            self._authenticated = False
             return False
 
         success = bool(response_payload.get("success"))
         message = str(response_payload.get("message", ""))
-        print(message)
+        self._authenticated = success
+        self._emit_status(message)
         return success
 
     def start_receiver_thread(self) -> None:
         """Start background receive loop."""
+        if self._receiver_thread is not None and self._receiver_thread.is_alive():
+            return
         self._receiver_thread = threading.Thread(target=self.receive_messages_loop, daemon=True)
         self._receiver_thread.start()
 
@@ -134,7 +225,7 @@ class SecureChatClient:
             try:
                 user_input = input("> ").strip()
             except (EOFError, KeyboardInterrupt):
-                print("\nExit requested.")
+                self._emit_status("\nExit requested.")
                 break
 
             if not user_input:
@@ -161,12 +252,12 @@ class SecureChatClient:
             if command == "raw":
                 raw_text = args[0]
                 if self._last_recipient is None:
-                    print("Use /send <recipient> <message> first to choose a recipient.")
+                    self._emit_status("Use /send <recipient> <message> first to choose a recipient.")
                 else:
                     self.send_chat(self._last_recipient, raw_text)
                 continue
 
-            print(f"Unknown command: {user_input}")
+            self._emit_status(f"Unknown command: {user_input}")
 
     def parse_local_command(self, user_input: str) -> tuple[str, tuple[Any, ...]]:
         """Parse local CLI command into a simple command tuple."""
@@ -190,12 +281,12 @@ class SecureChatClient:
 
         return "raw", (user_input,)
 
-    def send_chat(self, recipient: str, body: str) -> None:
+    def send_chat(self, recipient: str, body: str) -> bool:
         """Build and send one chat payload."""
         normalized_recipient = normalize_username(recipient)
         if not normalized_recipient:
-            print("Recipient cannot be empty.")
-            return
+            self._emit_status("Recipient cannot be empty.")
+            return False
 
         timestamp = self.current_timestamp_iso()
         message_hash = compute_chat_message_hash(self.username, normalized_recipient, body, timestamp)
@@ -211,26 +302,38 @@ class SecureChatClient:
         try:
             self.send_payload(chat_payload)
             self._last_recipient = normalized_recipient
+            return True
         except OSError:
-            print("Failed to send message: connection lost.")
+            self._emit_status("Failed to send message: connection lost.")
             self._running.clear()
+            self._authenticated = False
+            return False
 
-    def request_user_list(self) -> None:
+    def send_message_to_recipient(self, recipient: str, body: str) -> bool:
+        """UI-friendly alias for sending one message to a recipient."""
+        return self.send_chat(recipient=recipient, body=body)
+
+    def request_user_list(self) -> bool:
         """Request current online user list from server."""
         payload = build_user_list_request_message()
         try:
             self.send_payload(payload)
+            return True
         except OSError:
-            print("Failed to request user list: connection lost.")
+            self._emit_status("Failed to request user list: connection lost.")
             self._running.clear()
+            self._authenticated = False
+            return False
 
     def receive_messages_loop(self) -> None:
         """Continuously receive and process server messages."""
         while self._running.is_set():
             payload = self.receive_single_payload()
             if payload is None:
-                print("Server disconnected.")
-                self._running.clear()
+                disconnect_reason = "Server disconnected."
+                self._emit_status(disconnect_reason)
+                self.close()
+                self._emit_disconnect(disconnect_reason)
                 break
 
             self.process_incoming_message(payload)
@@ -253,24 +356,24 @@ class SecureChatClient:
 
         if message_type == MESSAGE_TYPE_AUTH_RESPONSE:
             message = payload.get("message", "")
-            print(f"[AUTH] {message}")
+            self._emit_status(f"[AUTH] {message}")
             return
 
-        print(f"Received unsupported message type: {message_type}")
+        self._emit_status(f"Received unsupported message type: {message_type}")
 
     def on_chat_message(self, payload: dict[str, Any]) -> None:
         """Validate integrity and display incoming chat message."""
         try:
             sender, recipient, body, timestamp, provided_hash = extract_chat_fields(payload)
         except ProtocolError as exc:
-            print(f"Invalid chat message: {exc}")
+            self._emit_status(f"Invalid chat message: {exc}")
             return
 
         normalized_sender = normalize_username(sender)
         normalized_recipient = normalize_username(recipient)
 
         if normalized_recipient != self.username:
-            print("Received a message not addressed to this client; ignoring.")
+            self._emit_status("Received a message not addressed to this client; ignoring.")
             return
 
         is_integrity_valid = verify_chat_message_hash(
@@ -281,33 +384,28 @@ class SecureChatClient:
             provided_hash,
         )
         if not is_integrity_valid:
-            print("Message integrity compromised: payload discarded.")
+            self._emit_status("Message integrity compromised: payload discarded.")
             return
 
-        print(f"[{timestamp}] {normalized_sender}: {body}")
+        self._emit_chat(normalized_sender, body, timestamp)
         self._last_recipient = normalized_sender
 
     def on_user_list(self, payload: dict[str, Any]) -> None:
         """Display online users from server."""
         users = payload.get("users", [])
         if not isinstance(users, list):
-            print("Received invalid user list payload.")
+            self._emit_status("Received invalid user list payload.")
             return
 
-        formatted_users = ", ".join(str(user) for user in users) if users else "No users online"
-        print(f"Online users: {formatted_users}")
+        normalized_users = [str(user) for user in users]
+        self._emit_user_list(normalized_users)
 
     def on_error_message(self, payload: dict[str, Any]) -> None:
         """Display structured error payload."""
         code = payload.get("code", "unknown")
         message = payload.get("message", "Unknown error")
         details = payload.get("details", "")
-
-        if details:
-            print(f"[ERROR {code}] {message} - {details}")
-            return
-
-        print(f"[ERROR {code}] {message}")
+        self._emit_error(str(code), str(message), str(details))
 
     def pop_next_raw_message(self) -> str | None:
         """Read the next newline-delimited raw JSON message from socket stream."""
@@ -343,7 +441,7 @@ class SecureChatClient:
             try:
                 return parse_message(raw_message)
             except ProtocolError as exc:
-                print(f"Received malformed payload: {exc}")
+                self._emit_status(f"Received malformed payload: {exc}")
 
     def send_payload(self, payload: dict[str, Any]) -> None:
         """Send one payload with thread-safe writes."""
@@ -372,6 +470,7 @@ class SecureChatClient:
         """Close socket and stop background thread."""
         self.send_exit(reason="client_shutdown")
         self._running.clear()
+        self._authenticated = False
 
         if self._socket is not None:
             try:
@@ -382,6 +481,7 @@ class SecureChatClient:
                 self._socket.close()
             except OSError:
                 pass
+            self._socket = None
 
         if self._receiver_thread is not None and self._receiver_thread.is_alive():
             if threading.current_thread() is not self._receiver_thread:
@@ -440,15 +540,8 @@ def main() -> None:
     )
 
     try:
-        client.connect_tls_socket()
-
-        if not client.receive_handshake():
+        if not client.connect_to_server():
             return
-
-        if not client.send_auth_request():
-            return
-
-        client.start_receiver_thread()
         client.read_console_input_loop()
     finally:
         client.close()

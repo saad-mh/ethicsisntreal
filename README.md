@@ -20,6 +20,7 @@ secure-chat/
 ├── message_protocol.py
 ├── auth_utils.py
 ├── registry.py
+├── tkinter_client.py
 ├── users.json
 ├── tests/
 │   ├── test_crypto.py
@@ -89,6 +90,28 @@ Insecure localhost mode (assignment demo only):
 ```bash
 python client.py --host 127.0.0.1 --port 5000 --username bob --password abcd --insecure
 ```
+
+### Start Tkinter Client UI
+
+Launch the GUI client:
+
+```bash
+python tkinter_client.py
+```
+
+The UI provides these fields and actions:
+- Server IP
+- Port
+- Username
+- Password
+- Recipient
+- Connect and Disconnect controls
+- Scrollable chat display
+- Message input and Send button
+
+TLS notes for the GUI mode:
+- `cert.pem` is used by the client to verify the server certificate.
+- `key.pem` remains required for the server startup and is validated by the UI as part of the project setup expectation.
 
 ## Client Commands
 

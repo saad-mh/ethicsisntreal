@@ -36,7 +36,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 DEFAULT_BUFFER_SIZE = 4096
 DEFAULT_MAX_MESSAGE_BYTES = 4096
-SERVER_NAME = "SecureChatServer/1.0"
+SERVER_NAME = "SecureChatServer/a"
 
 
 def configure_logging() -> None:
